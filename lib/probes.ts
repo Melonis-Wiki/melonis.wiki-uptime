@@ -1,5 +1,3 @@
-import mysql from "mysql2/promise";
-
 import type { ProbeErrorCode, ProbeResult, ServiceId } from "./types.js";
 
 export const TARGET_ORIGIN = "https://melonis.wiki";
@@ -7,11 +5,13 @@ export const MAPS_ORIGIN = "https://maps.melonis.wiki";
 export const PROBE_TIMEOUT_MS = 10_000;
 
 type HttpProbeDefinition = {
-  serviceId: Exclude<ServiceId, "database">;
+  serviceId: ServiceId;
   origin: string;
   path: string;
   accept: string;
-  validate: (response: Response) => Promise<ProbeErrorCode | null>;
+  /** Environment variable holding an optional Bearer key for a deeper check. */
+  bearerEnv?: string;
+  validate: (response: Response, keyed: boolean) => Promise<ProbeErrorCode | null>;
 };
 
 export const HTTP_PROBES: readonly HttpProbeDefinition[] = [
@@ -34,7 +34,29 @@ export const HTTP_PROBES: readonly HttpProbeDefinition[] = [
     origin: TARGET_ORIGIN,
     path: "/api/fetch?sections",
     accept: "application/json",
+    bearerEnv: "WIKI_FETCH_API_KEY",
     validate: validateFetchResponse,
+  },
+  {
+    serviceId: "api-v2",
+    origin: TARGET_ORIGIN,
+    path: "/api/v2/me",
+    accept: "application/json",
+    validate: validateKeyRequiredResponse,
+  },
+  {
+    serviceId: "oauth",
+    origin: TARGET_ORIGIN,
+    path: "/.well-known/openid-configuration",
+    accept: "application/json",
+    validate: validateDiscoveryResponse,
+  },
+  {
+    serviceId: "database",
+    origin: TARGET_ORIGIN,
+    path: "/api/health",
+    accept: "application/json",
+    validate: validateHealthResponse,
   },
   {
     serviceId: "maps",
@@ -85,9 +107,44 @@ export async function validateSearchResponse(
   return null;
 }
 
-export async function validateFetchResponse(
+/**
+ * The keyed APIs answer a request without a key with a documented JSON refusal.
+ * The wiki opens a database transaction before refusing, so this answer shows
+ * that the route and its database connection work. A throttled address gets 429
+ * from the same handler.
+ */
+export async function validateKeyRequiredResponse(
   response: Response,
 ): Promise<ProbeErrorCode | null> {
+  if (response.status !== 401 && response.status !== 429) {
+    return response.ok ? "unexpected_body" : "http_status";
+  }
+  const body = await readJson(response);
+  if (body === undefined) return "invalid_json";
+  const expectedCode = response.status === 401 ? "INVALID_KEY" : "AUTH_THROTTLED";
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    !("ok" in body) ||
+    body.ok !== false ||
+    !("code" in body) ||
+    body.code !== expectedCode
+  ) {
+    return "unexpected_body";
+  }
+  return null;
+}
+
+export async function validateFetchResponse(
+  response: Response,
+  keyed = false,
+): Promise<ProbeErrorCode | null> {
+  if (keyed && (response.status === 401 || response.status === 403)) {
+    return "configuration";
+  }
+  if (!keyed && (response.status === 401 || response.status === 429)) {
+    return validateKeyRequiredResponse(response);
+  }
   if (!response.ok) return "http_status";
   const body = await readJson(response);
   if (body === undefined) return "invalid_json";
@@ -106,6 +163,41 @@ export async function validateFetchResponse(
   return null;
 }
 
+/** Sign-in is switched off with a 503 when the wiki has no OAuth configuration. */
+export async function validateDiscoveryResponse(
+  response: Response,
+): Promise<ProbeErrorCode | null> {
+  if (!response.ok) return "http_status";
+  const body = await readJson(response);
+  if (body === undefined) return "invalid_json";
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    !("issuer" in body) ||
+    body.issuer !== TARGET_ORIGIN ||
+    !("authorization_endpoint" in body) ||
+    typeof body.authorization_endpoint !== "string" ||
+    !("token_endpoint" in body) ||
+    typeof body.token_endpoint !== "string"
+  ) {
+    return "unexpected_body";
+  }
+  return null;
+}
+
+/** The wiki's readiness check: MySQL answers and the upload volume is writable. */
+export async function validateHealthResponse(
+  response: Response,
+): Promise<ProbeErrorCode | null> {
+  if (!response.ok) return "http_status";
+  const body = await readJson(response);
+  if (body === undefined) return "invalid_json";
+  if (typeof body !== "object" || body === null || !("ok" in body) || body.ok !== true) {
+    return "unexpected_body";
+  }
+  return null;
+}
+
 export async function runHttpProbe(
   definition: HttpProbeDefinition,
   fetchImpl: typeof fetch = fetch,
@@ -115,6 +207,7 @@ export async function runHttpProbe(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
+  const bearer = definition.bearerEnv ? process.env[definition.bearerEnv]?.trim() : undefined;
   try {
     const response = await fetchImpl(`${definition.origin}${definition.path}`, {
       method: "GET",
@@ -123,10 +216,11 @@ export async function runHttpProbe(
       headers: {
         Accept: definition.accept,
         "User-Agent": "MelonisUptime/1.0 (+https://melonis.wiki)",
+        ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
       },
       signal: controller.signal,
     });
-    const errorCode = await definition.validate(response);
+    const errorCode = await definition.validate(response, Boolean(bearer));
     return {
       serviceId: definition.serviceId,
       success: errorCode === null,
@@ -148,58 +242,6 @@ export async function runHttpProbe(
   }
 }
 
-export async function runDatabaseProbe(
-  timeoutMs = PROBE_TIMEOUT_MS,
-): Promise<ProbeResult> {
-  const startedAt = performance.now();
-  const databaseUrl = process.env.DB?.trim();
-  if (!databaseUrl) {
-    return {
-      serviceId: "database",
-      success: false,
-      latencyMs: elapsedMs(startedAt),
-      errorCode: "configuration",
-    };
-  }
-
-  let connection: mysql.Connection | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    connection = await mysql.createConnection({
-      uri: databaseUrl,
-      connectTimeout: timeoutMs,
-      enableKeepAlive: true,
-    });
-    await Promise.race([
-      connection.query("SELECT 1 AS ok"),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("database_timeout")), timeoutMs);
-      }),
-    ]);
-    return {
-      serviceId: "database",
-      success: true,
-      latencyMs: elapsedMs(startedAt),
-    };
-  } catch (error) {
-    return {
-      serviceId: "database",
-      success: false,
-      latencyMs: elapsedMs(startedAt),
-      errorCode:
-        error instanceof Error && error.message === "database_timeout"
-          ? "timeout"
-          : "database",
-    };
-  } finally {
-    if (timer) clearTimeout(timer);
-    connection?.destroy();
-  }
-}
-
 export async function runAllProbes(): Promise<ProbeResult[]> {
-  return Promise.all([
-    ...HTTP_PROBES.map((definition) => runHttpProbe(definition)),
-    runDatabaseProbe(),
-  ]);
+  return Promise.all(HTTP_PROBES.map((definition) => runHttpProbe(definition)));
 }

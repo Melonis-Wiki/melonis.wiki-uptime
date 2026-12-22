@@ -5,6 +5,7 @@ import { createClient } from "redis";
 import type { UptimeRedisClient } from "@/lib/redis";
 import { RETENTION_MS } from "@/lib/state";
 import { RedisMonitorStore } from "@/lib/store";
+import { SERVICE_IDS, type ProbeResult } from "@/lib/types";
 
 const redisUrl = process.env.TEST_REDIS_URL?.trim();
 
@@ -17,34 +18,21 @@ test(
     const prefix = `melonis:uptime:test:${process.pid}:${Date.now()}`;
     const store = new RedisMonitorStore(client, prefix);
     const now = Date.now();
+    const cycle = SERVICE_IDS.map((serviceId): ProbeResult =>
+      serviceId === "website"
+        ? { serviceId, success: false, latencyMs: 100, errorCode: "network" }
+        : { serviceId, success: true, latencyMs: 30 },
+    );
 
     try {
       assert.equal(await store.claimMinute(now), true);
       assert.equal(await store.claimMinute(now), false);
 
-      await store.saveCycle(
-        [
-          { serviceId: "website", success: false, latencyMs: 100, errorCode: "network" },
-          { serviceId: "search", success: true, latencyMs: 20 },
-          { serviceId: "fetch", success: true, latencyMs: 25 },
-          { serviceId: "database", success: true, latencyMs: 5 },
-          { serviceId: "maps", success: true, latencyMs: 30 },
-        ],
-        now - RETENTION_MS - 1,
-      );
-      await store.saveCycle(
-        [
-          { serviceId: "website", success: false, latencyMs: 100, errorCode: "network" },
-          { serviceId: "search", success: true, latencyMs: 20 },
-          { serviceId: "fetch", success: true, latencyMs: 25 },
-          { serviceId: "database", success: true, latencyMs: 5 },
-          { serviceId: "maps", success: true, latencyMs: 30 },
-        ],
-        now,
-      );
+      await store.saveCycle(cycle, now - RETENTION_MS - 1);
+      await store.saveCycle(cycle, now);
 
       const status = await store.getStatus(now);
-      assert.equal(status.services.length, 5);
+      assert.equal(status.services.length, SERVICE_IDS.length);
       assert.equal(status.services[0].state, "down");
       assert.equal(status.services[0].uptimePercent, 0);
       assert.equal(status.services[1].state, "up");

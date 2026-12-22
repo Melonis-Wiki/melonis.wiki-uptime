@@ -12,15 +12,12 @@ export async function runMonitoringCycle(timestamp = Date.now()): Promise<void> 
 
   const results = await runAllProbes();
   await store.saveCycle(results, timestamp);
-  console.info("[uptime] monitoring cycle complete", {
-    timestamp: new Date(timestamp).toISOString(),
-    results: results.map(({ serviceId, success, latencyMs, errorCode }) => ({
-      serviceId,
-      success,
-      latencyMs,
-      errorCode,
-    })),
-  });
+  // One line per probe, so log searches can match a service and its result together.
+  for (const { serviceId, success, latencyMs, errorCode } of results) {
+    console.info(
+      `[uptime] probe ${serviceId} ${success ? "ok" : `failed:${errorCode}`} ${latencyMs}ms`,
+    );
+  }
 }
 
 function runSafely(): void {

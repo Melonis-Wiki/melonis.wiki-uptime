@@ -1,4 +1,12 @@
-export const SERVICE_IDS = ["website", "search", "fetch", "database", "maps"] as const;
+export const SERVICE_IDS = [
+  "website",
+  "search",
+  "fetch",
+  "api-v2",
+  "oauth",
+  "database",
+  "maps",
+] as const;
 
 export type ServiceId = (typeof SERVICE_IDS)[number];
 export type ServiceState = "up" | "degraded" | "down" | "unknown";
@@ -6,8 +14,10 @@ export type ServiceState = "up" | "degraded" | "down" | "unknown";
 export const SERVICE_NAMES: Record<ServiceId, string> = {
   website: "Основной сайт",
   search: "Поиск",
-  fetch: "Fetch API",
-  database: "База данных",
+  fetch: "Fetch API (v1)",
+  "api-v2": "API v2",
+  oauth: "Вход через melonis.wiki",
+  database: "База данных и хранилище",
   maps: "Карты",
 };
 
@@ -17,8 +27,7 @@ export type ProbeErrorCode =
   | "http_status"
   | "invalid_json"
   | "unexpected_body"
-  | "configuration"
-  | "database";
+  | "configuration";
 
 export type ProbeResult = {
   serviceId: ServiceId;
